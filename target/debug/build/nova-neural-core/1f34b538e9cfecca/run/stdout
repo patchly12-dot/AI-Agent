@@ -1,0 +1,9 @@
+cargo:rerun-if-changed=cpp/nn_engine.hpp
+cargo:rerun-if-changed=cpp/nn_engine.cpp
+cargo:rerun-if-changed=cpp/apple_gpu.mm
+cargo:rustc-link-search=native=/Users/aekapatchpetchwut/Desktop/AI Agent/Code/nova-neural-core/target/debug/build/nova-neural-core/1f34b538e9cfecca/out
+cargo:rustc-link-lib=static=nn_engine
+cargo:rustc-link-lib=c++
+cargo:rustc-link-lib=framework=Accelerate
+cargo:rustc-link-lib=framework=Metal
+cargo:rustc-link-lib=framework=Foundation
