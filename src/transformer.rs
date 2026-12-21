@@ -33,7 +33,11 @@ impl ByteTokenizer {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        String::from_utf8(bytes).map_err(|_| {
+            NeuralError::InvalidDimension(
+                "byte tokenizer sequence does not form valid UTF-8".to_string(),
+            )
+        })
     }
 
     pub fn save_json(&self, path: impl AsRef<Path>) -> Result<(), NeuralError> {
@@ -327,8 +331,9 @@ impl TransformerModel {
             tokens.push(0);
         }
         let mut rng = Rng::new(seed);
+        let mut utf8_state = Utf8State::default();
 
-        for _ in 0..max_new_tokens {
+        for step in 0..max_new_tokens {
             if tokens.len() > self.config.max_sequence_len {
                 let keep_from = tokens.len() - self.config.max_sequence_len;
                 tokens.drain(..keep_from);
@@ -336,7 +341,10 @@ impl TransformerModel {
             let cache = self.forward(&tokens, backend)?;
             let last = tokens.len() - 1;
             let logits = &cache.logits[last * VOCAB_SIZE..(last + 1) * VOCAB_SIZE];
-            let next = sample_token(logits, temperature, &mut rng)?;
+            let remaining = max_new_tokens - step - 1;
+            let (next, next_state) =
+                sample_utf8_token(logits, temperature, &mut rng, utf8_state, remaining)?;
+            utf8_state = next_state;
             tokens.push(next);
             generated.push(next);
         }
@@ -880,21 +888,103 @@ fn take_tensor(
         })
 }
 
-fn sample_token(logits: &[f32], temperature: f32, rng: &mut Rng) -> Result<usize, NeuralError> {
-    if logits.iter().any(|value| !value.is_finite()) {
+#[derive(Clone, Copy, Default)]
+struct Utf8State {
+    remaining: usize,
+    next_min: u8,
+    next_max: u8,
+}
+
+impl Utf8State {
+    fn advance(self, byte: u8) -> Option<Self> {
+        if self.remaining > 0 {
+            if !(self.next_min..=self.next_max).contains(&byte) {
+                return None;
+            }
+            return Some(Self {
+                remaining: self.remaining - 1,
+                next_min: 0x80,
+                next_max: 0xbf,
+            });
+        }
+        match byte {
+            0x20..=0x7e | b'\t' | b'\n' | b'\r' => Some(Self::default()),
+            0xc2..=0xdf => Some(Self {
+                remaining: 1,
+                next_min: 0x80,
+                next_max: 0xbf,
+            }),
+            0xe0 => Some(Self {
+                remaining: 2,
+                next_min: 0xa0,
+                next_max: 0xbf,
+            }),
+            0xe1..=0xec | 0xee..=0xef => Some(Self {
+                remaining: 2,
+                next_min: 0x80,
+                next_max: 0xbf,
+            }),
+            0xed => Some(Self {
+                remaining: 2,
+                next_min: 0x80,
+                next_max: 0x9f,
+            }),
+            0xf0 => Some(Self {
+                remaining: 3,
+                next_min: 0x90,
+                next_max: 0xbf,
+            }),
+            0xf1..=0xf3 => Some(Self {
+                remaining: 3,
+                next_min: 0x80,
+                next_max: 0xbf,
+            }),
+            0xf4 => Some(Self {
+                remaining: 3,
+                next_min: 0x80,
+                next_max: 0x8f,
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn sample_utf8_token(
+    logits: &[f32],
+    temperature: f32,
+    rng: &mut Rng,
+    state: Utf8State,
+    remaining_tokens: usize,
+) -> Result<(usize, Utf8State), NeuralError> {
+    if logits.len() != VOCAB_SIZE || logits.iter().any(|value| !value.is_finite()) {
+        return Err(NeuralError::NumericalError);
+    }
+    let mut candidates = Vec::new();
+    for (token, logit) in logits.iter().copied().enumerate() {
+        let Some(next_state) = state.advance(token as u8) else {
+            continue;
+        };
+        if next_state.remaining <= remaining_tokens {
+            candidates.push((token, logit, next_state));
+        }
+    }
+    if candidates.is_empty() {
         return Err(NeuralError::NumericalError);
     }
     if temperature == 0.0 {
-        return Ok(logits
+        return Ok(candidates
             .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map_or(0, |(index, _)| index));
+            .max_by(|left, right| left.1.total_cmp(&right.1))
+            .map(|(token, _, state)| (*token, *state))
+            .unwrap_or((0, Utf8State::default())));
     }
-    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut probabilities: Vec<f32> = logits
+    let max = candidates
         .iter()
-        .map(|logit| ((logit - max) / temperature).exp())
+        .map(|(_, logit, _)| *logit)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let probabilities: Vec<f32> = candidates
+        .iter()
+        .map(|(_, logit, _)| ((*logit - max) / temperature).exp())
         .collect();
     let sum: f32 = probabilities.iter().sum();
     if !sum.is_finite() || sum <= 0.0 {
@@ -902,13 +992,14 @@ fn sample_token(logits: &[f32], temperature: f32, rng: &mut Rng) -> Result<usize
     }
     let threshold = rng.next_f32() * sum;
     let mut accumulated = 0.0;
-    for (index, probability) in probabilities.iter_mut().enumerate() {
-        accumulated += *probability;
+    for (candidate, probability) in candidates.iter().zip(probabilities) {
+        accumulated += probability;
         if accumulated >= threshold {
-            return Ok(index);
+            return Ok((candidate.0, candidate.2));
         }
     }
-    Ok(probabilities.len() - 1)
+    let (token, _, state) = candidates[candidates.len() - 1];
+    Ok((token, state))
 }
 
 fn byte_tokenizer_json() -> String {
@@ -1103,6 +1194,34 @@ mod tests {
             tokenizer.decode(&tokenizer.encode(text)).expect("decode"),
             text
         );
+        assert!(tokenizer.decode(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn generation_always_returns_valid_utf8_for_thai_prompts() {
+        let model = TransformerModel::new(TransformerConfig {
+            d_model: 4,
+            max_sequence_len: 16,
+            learning_rate: 0.01,
+            seed: 53,
+        })
+        .expect("model");
+        for temperature in [0.0, 0.8] {
+            let generated = model
+                .generate(
+                    "ภาษาไทย",
+                    101,
+                    temperature,
+                    9,
+                    ComputeBackend::CpuAccelerate,
+                )
+                .expect("UTF-8 constrained generation");
+            assert!(!generated.contains('\u{fffd}'));
+            assert!(generated.chars().all(|character| {
+                !character.is_control() || matches!(character, '\t' | '\n' | '\r')
+            }));
+            assert!(std::str::from_utf8(generated.as_bytes()).is_ok());
+        }
     }
 
     #[test]

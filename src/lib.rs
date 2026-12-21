@@ -1,12 +1,14 @@
 #![deny(unsafe_code)]
 
 mod ffi;
+pub mod rag;
 mod safetensors;
 pub mod tensor;
 pub mod transformer;
 
 use std::fmt;
 
+pub use rag::{RagIndex, RetrievedChunk};
 pub use tensor::{Tensor2D, TensorView, TensorViewMut, UnifiedTensor2D};
 pub use transformer::{ByteTokenizer, TransformerConfig, TransformerModel};
 

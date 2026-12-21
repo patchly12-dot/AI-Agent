@@ -22,6 +22,14 @@ Hybrid C++ / Rust neural network core built for Apple Silicon (`Accelerate` CPU/
 
 The built-in tokenizer maps each UTF-8 byte to one of 256 tokens. Provide a plain UTF-8 corpus, preferably with representative conversation turns such as `User: ...\nAssistant: ...`. Larger and more varied corpora require more training steps and time.
 
+Train with a local corpus and save the resulting model package (training data and checkpoints under `checkpoints/` are excluded from Git):
+
+```bash
+cargo run --release --example train_corpus -- path/to/your-corpus.txt checkpoints/my-model 1000
+```
+
+The checked-in architecture is intentionally tiny and the supplied sales examples are only a smoke-test corpus; a lower training loss does not mean the model can reliably answer unseen questions. Use a much larger, permission-cleared dataset and evaluate held-out prompts before relying on its outputs.
+
 ```rust
 use nova_neural_core::{ComputeBackend, TransformerConfig, TransformerModel};
 
@@ -49,6 +57,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Local RAG retrieval
+
+`RagIndex` chunks local text, ranks matching chunks with BM25-style lexical scoring (including character bigrams for Thai), and builds a context-bounded prompt. Retrieved text is labeled as untrusted reference material; this is retrieval, not a guarantee that a small model will follow sources accurately.
+
+```rust
+use std::error::Error;
+use nova_neural_core::{ComputeBackend, RagIndex, TransformerModel};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let model = TransformerModel::load_pretrained("checkpoints/my-model")?;
+    let text = std::fs::read_to_string("sales-guide.txt")?;
+    let mut index = RagIndex::new();
+    index.add_document("sales-guide.txt", &text)?;
+    let prompt = index.build_prompt("ลูกค้าบอกว่าสินค้าแพง ควรตอบอย่างไร", 3, 256)?;
+    let answer = model.generate(&prompt, 120, 0.4, 7, ComputeBackend::Auto)?;
+    println!("{answer}");
+    Ok(())
+}
+```
+
+Tool execution and MCP transport are intentionally not implemented in this crate: Nova's backend must expose tools to the model, validate arguments, and require its existing policy/approval gate before executing anything. The backend source is not part of this repository, so this change does not bypass that boundary.
 
 ## Verify
 
