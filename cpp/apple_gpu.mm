@@ -151,6 +151,41 @@ id<MTLBuffer> wrap_or_copy_buffer(
     return [device newBufferWithBytes:ptr length:byte_len options:MTLResourceStorageModeShared];
 }
 
+id<MTLBuffer> wrap_unified_buffer(
+    id<MTLDevice> device,
+    const void* ptr,
+    size_t byte_len,
+    size_t page_size
+) {
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if ((addr % page_size) == 0 && byte_len > 0) {
+        size_t padded_len = byte_len;
+        size_t remainder = byte_len % page_size;
+        if (remainder != 0) {
+            size_t padding = page_size - remainder;
+            if (byte_len <= SIZE_MAX - padding) {
+                padded_len += padding;
+                id<MTLBuffer> nocopy = [device newBufferWithBytesNoCopy:const_cast<void*>(ptr)
+                                                                 length:padded_len
+                                                                options:MTLResourceStorageModeShared
+                                                            deallocator:nil];
+                if (nocopy) {
+                    return nocopy;
+                }
+            }
+        } else {
+            id<MTLBuffer> nocopy = [device newBufferWithBytesNoCopy:const_cast<void*>(ptr)
+                                                             length:byte_len
+                                                            options:MTLResourceStorageModeShared
+                                                        deallocator:nil];
+            if (nocopy) {
+                return nocopy;
+            }
+        }
+    }
+    return [device newBufferWithBytes:ptr length:byte_len options:MTLResourceStorageModeShared];
+}
+
 id<MTLBuffer> wrap_or_alloc_output(
     id<MTLDevice> device,
     void* ptr,
@@ -219,9 +254,11 @@ extern "C" int32_t nova_apple_gpu_linear_forward(
         const size_t b_bytes = bias ? out_dim * sizeof(float) : sizeof(float);
 
         id<MTLBuffer> x_buf = wrap_or_copy_buffer(rt.device, x, x_bytes, rt.pageSize);
-        id<MTLBuffer> w_buf = wrap_or_copy_buffer(rt.device, w, w_bytes, rt.pageSize);
+        id<MTLBuffer> w_buf = wrap_unified_buffer(rt.device, w, w_bytes, rt.pageSize);
         float dummy_bias = 0.0f;
-        id<MTLBuffer> b_buf = wrap_or_copy_buffer(rt.device, bias ? bias : &dummy_bias, b_bytes, rt.pageSize);
+        id<MTLBuffer> b_buf = bias
+            ? wrap_unified_buffer(rt.device, bias, b_bytes, rt.pageSize)
+            : wrap_or_copy_buffer(rt.device, &dummy_bias, b_bytes, rt.pageSize);
         bool y_nocopy = false;
         id<MTLBuffer> y_buf = wrap_or_alloc_output(rt.device, y, y_bytes, rt.pageSize, &y_nocopy);
 

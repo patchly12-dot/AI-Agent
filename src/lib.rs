@@ -2,12 +2,10 @@
 
 mod ffi;
 pub mod tensor;
-pub mod transformer;
 
 use std::fmt;
 
 pub use tensor::{Tensor2D, TensorView, TensorViewMut, UnifiedTensor2D};
-pub use transformer::{ByteTokenizer, TransformerModel};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Activation {
@@ -111,7 +109,6 @@ pub struct LinearLayer {
     activation: Activation,
 }
 
-
 impl LinearLayer {
     pub fn new(
         weights: UnifiedTensor2D,
@@ -138,7 +135,7 @@ impl LinearLayer {
             activation,
         })
     }
-   pub fn from_slices(
+    pub fn from_slices(
         weights: &[f32],
         out_dim: usize,
         in_dim: usize,
@@ -168,9 +165,9 @@ impl LinearLayer {
     pub fn bias(&self) -> Option<&[f32]> {
         self.bias.as_deref()
     }
-    
+
     /// Zero-copy forward pass: `output = act(input * W^T + bias)`.
-     pub fn forward(
+    pub fn forward(
         &self,
         input: TensorView<'_>,
         mut output: TensorViewMut<'_>,
@@ -265,13 +262,13 @@ impl LinearLayer {
             }
         }
         let mut dz_buf = UnifiedTensor2D::zeros(batch, self.out_dim())?;
-        let grad_liner = if self.activation != Activation :: None {
+        let grad_linear = if self.activation != Activation::None {
             let z = pre_act.ok_or_else(|| {
                 NeuralError::InvalidDimension(
-                "pre_act is required when activation !=None".to_string(),
-               )
-           })?;
-           if z.rows() != batch || z.cols() != self.out_dim() {
+                    "pre_act is required when activation is enabled".to_string(),
+                )
+            })?;
+            if z.rows() != batch || z.cols() != self.out_dim() {
                 return Err(NeuralError::InvalidDimension(format!(
                     "pre_act shape [{}, {}] != expected [{}, {}]",
                     z.rows(),
@@ -282,19 +279,19 @@ impl LinearLayer {
             }
             ffi::activation_backward(
                 z.as_slice(),
-                dy.as_slice(), 
-                dz_buf.as_mut_slice(), 
+                dy.as_slice(),
+                dz_buf.as_mut_slice(),
                 self.activation as i32,
             )?;
             dz_buf.as_slice()
         } else {
             dy.as_slice()
         };
-    
+
         ffi::linear_backward(
             input.as_slice(),
             self.weights.as_slice(),
-            grad_liner,
+            grad_linear,
             dx.as_mut().map(TensorViewMut::as_mut_slice),
             dw.as_mut().map(TensorViewMut::as_mut_slice),
             db,
@@ -339,7 +336,6 @@ impl LinearLayer {
 }
 
 /// Multi-layer perceptron that dispatches a full batch across all layers in a single FFI call.
-#[derive(Clone, Debug)]
 pub struct MlpNetwork {
     layers: Vec<LinearLayer>,
 }
@@ -375,11 +371,36 @@ impl MlpNetwork {
         &self.layers
     }
 
+    /// Train the same batch for multiple iterations and return each pre-update MSE loss.
+    pub fn train_iterations(
+        &mut self,
+        input: TensorView<'_>,
+        target: TensorView<'_>,
+        iterations: usize,
+        lr: f32,
+        backend: ComputeBackend,
+    ) -> Result<Vec<f32>, NeuralError> {
+        if iterations == 0 {
+            return Err(NeuralError::InvalidDimension(
+                "training iterations must be greater than zero".to_string(),
+            ));
+        }
+
+        let mut losses = Vec::new();
+        losses
+            .try_reserve_exact(iterations)
+            .map_err(|_| NeuralError::AllocationFailed)?;
+        for _ in 0..iterations {
+            losses.push(self.train_step(input, target, lr, backend)?);
+        }
+        Ok(losses)
+    }
+
     /// Run an entire batch through all layers in one FFI boundary crossing.
     pub fn forward_batch(
         &self,
-        input: TensorView<'>,
-        mut output: TensorViewMut<'>,
+        input: TensorView<'_>,
+        mut output: TensorViewMut<'_>,
         backend: ComputeBackend,
     ) -> Result<(), NeuralError> {
         if input.cols() != self.in_dim() {
@@ -399,12 +420,15 @@ impl MlpNetwork {
             )));
         }
 
-        let descs: Vecffi::NnLayerDesc> = self
+        let descs: Vec<ffi::NnLayerDesc> = self
             .layers
             .iter()
             .map(|layer| ffi::NnLayerDesc {
                 weights: layer.weights.as_slice().as_ptr(),
-                bias: layer.bias.as_deref().map_or(std::ptr::null(), <[f32]>::as_ptr),
+                bias: layer
+                    .bias
+                    .as_deref()
+                    .map_or(std::ptr::null(), <[f32]>::as_ptr),
                 in_dim: layer.in_dim(),
                 out_dim: layer.out_dim(),
                 activation: layer.activation as i32,
@@ -419,25 +443,32 @@ impl MlpNetwork {
             backend,
         )
     }
-/// Train all layers for one step (Forward with pre-activation cache -> MSE Loss -> Backprop -> SGD).
+    /// Train all layers for one step using MSE loss and SGD.
     pub fn train_step(
         &mut self,
-        input: TensorView<'>,
-        target: TensorView<'>,
+        input: TensorView<'_>,
+        target: TensorView<'_>,
         lr: f32,
         backend: ComputeBackend,
     ) -> Result<f32, NeuralError> {
         let batch = input.rows();
-        if input.cols() != self.in_dim() || target.rows() != batch || target.cols() != self.out_dim(){
+        if input.cols() != self.in_dim()
+            || target.rows() != batch
+            || target.cols() != self.out_dim()
+        {
             return Err(NeuralError::InvalidDimension(
                 "train_step shape mismatch".to_string(),
             ));
         }
+        if !lr.is_finite() || lr <= 0.0 {
+            return Err(NeuralError::InvalidDimension(
+                "learning rate must be finite and greater than zero".to_string(),
+            ));
+        }
         let num_layers = self.layers.len();
-        let mut layers_inputs: Vec = Vec::wiht_capacity(num_layers);
-        let mut pre_acts: Vec = Vec::with_capacity(num_layers);
-
-        let mut cur_in = UnifiedTensor2D::from_slice(input.as_slice(),batch, self.in_dim())?;
+        let mut layers_inputs = Vec::with_capacity(num_layers);
+        let mut pre_acts = Vec::with_capacity(num_layers);
+        let mut cur_in = UnifiedTensor2D::from_slice(input.as_slice(), batch, self.in_dim())?;
 
         for layer in &self.layers {
             let out_dim = layer.out_dim();
@@ -446,59 +477,69 @@ impl MlpNetwork {
                 cur_in.as_slice(),
                 layer.weights.as_slice(),
                 layer.bias.as_deref(),
-                z.as_mut_slice(),
+                pre_act.as_mut_slice(),
                 batch,
                 layer.in_dim(),
                 out_dim,
                 Activation::None as i32,
                 backend,
             )?;
-            let mut a = UnifiedTensor2D::from_slice(z.as_slice(), batch, out_dim)?;
-            if layer.activation != Activation:: None {
-                activate_in_place(a.as_mut_slice(), layer.activation)?;
+            let mut activation_output =
+                UnifiedTensor2D::from_slice(pre_act.as_slice(), batch, out_dim)?;
+            if layer.activation != Activation::None {
+                activate_in_place(activation_output.as_mut_slice(), layer.activation)?;
             }
             layers_inputs.push(cur_in);
-            pre_acts.push(z);
-            cur_in = a;
+            pre_acts.push(pre_act);
+            cur_in = activation_output;
         }
-        let n = cur_in.len();
+        let element_count = cur_in.len();
         let mut loss = 0.0f32;
-        let mut dy = UnifiedTensor2D::zeros(batch, self.out_dim())?;
-        for ((g,p),t)in grad_y
-        .as_mut_slice()
-        .iter_mut()
-            .zip(cur_in.as_slice().iter())
-            .zip(target.as_slice().iter())
-       {
-        let diff = *p - *t;
-        loss += diff * diff;
-        *g = 2.0 * diff / n as f32;
-       }
-       loss /= n as f32;
-       for i in (0..num_layers).rev(){
-        let in_dim = self.layers[i].in_dim();
-        let out_dim = self.layers[i].out_dim();
-        let mut dx = if i >0 {
-            Some(UnifiedTensor2D::zeros(batch, in_dim)?)
-        } else {
-            None
-        };
-        let mut dw = UnifiedTensor2D::zeros(out_dim, in_dim)?;
-        let mut db = vec![0.0f32; out_dim];
-        self.layers[i].backward(
-            layers_inputs[i].view(),
-            Some(pre_acts[i].view()),
-            grad_y.view(),
-            dx.as_mut()..map(UnifiedTensor2D::view_mut),
-            Some(dw.view_mut()),
-            Some(&mut db),
-        )?;
-        self.layers[i].apply_sgd(dw.view(), Some(&db), lr)?;
-        if let Some(prev_grad) = dx {
-            grad_y = prev_grad;
+        let mut grad = UnifiedTensor2D::zeros(batch, self.out_dim())?;
+        for ((gradient, prediction), expected) in grad
+            .as_mut_slice()
+            .iter_mut()
+            .zip(cur_in.as_slice())
+            .zip(target.as_slice())
+        {
+            let diff = *prediction - *expected;
+            loss += diff * diff;
+            *gradient = 2.0 * diff / element_count as f32;
         }
-       }
-       Ok(loss)
+        loss /= element_count as f32;
+
+        let mut weight_grads = Vec::with_capacity(num_layers);
+        let mut bias_grads = Vec::with_capacity(num_layers);
+        for i in (0..num_layers).rev() {
+            let in_dim = self.layers[i].in_dim();
+            let out_dim = self.layers[i].out_dim();
+            let mut dx = if i > 0 {
+                Some(UnifiedTensor2D::zeros(batch, in_dim)?)
+            } else {
+                None
+            };
+            let mut dw = UnifiedTensor2D::zeros(out_dim, in_dim)?;
+            let mut db = vec![0.0f32; out_dim];
+            let dx_view = dx.as_mut().map(UnifiedTensor2D::view_mut);
+            self.layers[i].backward(
+                layers_inputs[i].view(),
+                Some(pre_acts[i].view()),
+                grad.view(),
+                dx_view,
+                Some(dw.view_mut()),
+                Some(&mut db),
+            )?;
+            weight_grads.push(dw);
+            bias_grads.push(db);
+            if let Some(prev_grad) = dx {
+                grad = prev_grad;
+            }
+        }
+
+        for (i, (dw, db)) in weight_grads.iter().zip(&bias_grads).enumerate() {
+            self.layers[num_layers - 1 - i].apply_sgd(dw.view(), Some(db), lr)?;
+        }
+        Ok(loss)
     }
 }
 
@@ -530,7 +571,7 @@ mod tests {
     #[test]
     fn zero_copy_linear_forward_matches_reference() {
         // W: [2, 3], X: [2, 3], bias: [2]
-        let layers = LinearLayer::from_slices(
+        let layer = LinearLayer::from_slices(
             &[1.0, -2.0, 0.5, 0.0, 1.0, 3.0],
             2,
             3,
@@ -538,11 +579,6 @@ mod tests {
             Activation::Relu,
         )
         .expect("valid linear layer");
-
-        let w = Tensor2D::from_vec(vec![1.0, -2.0, 0.5, 0.0, 1.0, 3.0], 2, 3)
-            .expect("valid weight matrix");
-        let layer = LinearLayer::new(w, Some(vec![0.5, -1.0]), Activation::Relu)
-            .expect("valid linear layer");
 
         let x = [2.0f32, 1.0, -4.0, -1.0, 2.0, 1.0];
         let mut y = [0.0f32; 4];
@@ -561,8 +597,14 @@ mod tests {
     #[test]
     fn unified_buffer_zero_copy_and_gpu_if_available() {
         let caps = hardware_caps().expect("caps");
-        let w = Tensor2D::from_vec(vec![1.0, 2.0, -1.0, 0.5, 0.5, 1.5], 2, 3).expect("w");
-        let layer = LinearLayer::new(w, Some(vec![0.25, -0.5]), Activation::Silu).expect("layer");
+        let layer = LinearLayer::from_slices(
+            &[1.0, 2.0, -1.0, 0.5, 0.5, 1.5],
+            2,
+            3,
+            Some(&[0.25, -0.5]),
+            Activation::Silu,
+        )
+        .expect("layer");
 
         let x_unified = UnifiedTensor2D::from_slice(&[1.0, 2.0, 3.0, -1.0, 0.0, 2.0], 2, 3)
             .expect("unified input");
@@ -587,14 +629,14 @@ mod tests {
     #[test]
     fn single_ffi_mlp_batch_forward_works() {
         let l1 = LinearLayer::new(
-            Tensor2D::from_vec(vec![1.0, 0.0, 0.0, 2.0, -1.0, 1.0], 3, 2).expect("w1"),
-            Some(vec![0.0, 1.0, 0.5]),
+            UnifiedTensor2D::from_slice(&[1.0, 0.0, 0.0, 2.0, -1.0, 1.0], 3, 2).expect("w1"),
+            Some(&[0.0, 1.0, 0.5]),
             Activation::Relu,
         )
         .expect("l1");
         let l2 = LinearLayer::new(
-            Tensor2D::from_vec(vec![1.0, -0.5, 2.0], 1, 3).expect("w2"),
-            Some(vec![0.25]),
+            UnifiedTensor2D::from_slice(&[1.0, -0.5, 2.0], 1, 3).expect("w2"),
+            Some(&[0.25]),
             Activation::None,
         )
         .expect("l2");
@@ -612,9 +654,138 @@ mod tests {
     }
 
     #[test]
+    fn mlp_train_step_backpropagates_through_activations() {
+        let layers = [Activation::Relu, Activation::Gelu, Activation::Silu]
+            .into_iter()
+            .map(|activation| {
+                LinearLayer::from_slices(&[1.0], 1, 1, Some(&[0.0]), activation)
+                    .expect("valid layer")
+            })
+            .collect();
+        let mut network = MlpNetwork::new(layers).expect("valid network");
+        let input = Tensor2D::from_vec(vec![1.0, 2.0], 2, 1).expect("input");
+        let target = Tensor2D::from_vec(vec![0.5, 0.5], 2, 1).expect("target");
+
+        let losses = network
+            .train_iterations(
+                input.view(),
+                target.view(),
+                40,
+                0.02,
+                ComputeBackend::CpuAccelerate,
+            )
+            .expect("training iterations");
+        assert_eq!(losses.len(), 40);
+        assert!(
+            losses.last().expect("at least one loss") < &losses[0],
+            "losses did not decrease: {losses:?}"
+        );
+
+        let mut prediction = Tensor2D::zeros(2, 1).expect("prediction");
+        network
+            .forward_batch(
+                input.view(),
+                prediction.view_mut(),
+                ComputeBackend::CpuAccelerate,
+            )
+            .expect("forward pass");
+        let final_loss = prediction
+            .as_slice()
+            .iter()
+            .zip(target.as_slice())
+            .map(|(prediction, target)| (prediction - target).powi(2))
+            .sum::<f32>()
+            / prediction.as_slice().len() as f32;
+        assert!(final_loss < 0.25, "final loss was {final_loss}");
+    }
+
+    #[test]
+    fn activation_backprop_gradients_match_finite_differences() {
+        let input = Tensor2D::from_vec(vec![0.6, -0.3, -1.0, 0.8], 2, 2).expect("input");
+        let target = [0.1f32, 0.6];
+        let initial_weights = [0.7f32, -0.4];
+        let bias = [0.2f32];
+        let epsilon = 1e-3f32;
+
+        for activation in [Activation::Relu, Activation::Gelu, Activation::Silu] {
+            let layer = LinearLayer::from_slices(&initial_weights, 1, 2, Some(&bias), activation)
+                .expect("valid layer");
+            let mut prediction = Tensor2D::zeros(2, 1).expect("prediction");
+            layer
+                .forward(
+                    input.view(),
+                    prediction.view_mut(),
+                    ComputeBackend::CpuAccelerate,
+                )
+                .expect("forward pass");
+
+            let pre_act_values: Vec<f32> = (0..2)
+                .map(|row| {
+                    let x = &input.as_slice()[row * 2..row * 2 + 2];
+                    x[0] * initial_weights[0] + x[1] * initial_weights[1] + bias[0]
+                })
+                .collect();
+            let pre_act = Tensor2D::from_vec(pre_act_values, 2, 1).expect("pre-activation");
+            let mut upstream = Tensor2D::zeros(2, 1).expect("upstream gradient");
+            for ((gradient, prediction), target) in upstream
+                .as_mut_slice()
+                .iter_mut()
+                .zip(prediction.as_slice())
+                .zip(target)
+            {
+                *gradient = prediction - target;
+            }
+            let mut weight_gradient = Tensor2D::zeros(1, 2).expect("weight gradient");
+            layer
+                .backward(
+                    input.view(),
+                    Some(pre_act.view()),
+                    upstream.view(),
+                    None,
+                    Some(weight_gradient.view_mut()),
+                    None,
+                )
+                .expect("backward pass");
+
+            let loss_for_weights = |weights: &[f32]| {
+                let candidate = LinearLayer::from_slices(weights, 1, 2, Some(&bias), activation)
+                    .expect("valid candidate layer");
+                let mut output = Tensor2D::zeros(2, 1).expect("output");
+                candidate
+                    .forward(
+                        input.view(),
+                        output.view_mut(),
+                        ComputeBackend::CpuAccelerate,
+                    )
+                    .expect("candidate forward");
+                output
+                    .as_slice()
+                    .iter()
+                    .zip(target)
+                    .map(|(prediction, target)| (prediction - target).powi(2))
+                    .sum::<f32>()
+                    / target.len() as f32
+            };
+
+            for (index, analytic_gradient) in weight_gradient.as_slice().iter().enumerate() {
+                let mut plus = initial_weights;
+                let mut minus = initial_weights;
+                plus[index] += epsilon;
+                minus[index] -= epsilon;
+                let numeric_gradient =
+                    (loss_for_weights(&plus) - loss_for_weights(&minus)) / (2.0 * epsilon);
+                assert!(
+                    (analytic_gradient - numeric_gradient).abs() < 2e-3,
+                    "{activation:?} weight {index}: backprop {analytic_gradient}, finite difference {numeric_gradient}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn softmax_rows_sums_to_one() {
-        let input = Tensor2D::from_vec(vec![1000.0, 1001.0, 999.0, 1.0, 2.0, 3.0], 2, 3)
-            .expect("input");
+        let input =
+            Tensor2D::from_vec(vec![1000.0, 1001.0, 999.0, 1.0, 2.0, 3.0], 2, 3).expect("input");
         let mut out = Tensor2D::zeros(2, 3).expect("out");
         softmax_rows(input.view(), out.view_mut()).expect("softmax");
 
@@ -630,14 +801,13 @@ mod tests {
     fn backward_and_sgd_reduces_loss() {
         // Learn y = 2*x0 - 3*x1 + 1
         let mut layer = LinearLayer::new(
-            Tensor2D::zeros(1, 2).expect("w"),
-            Some(vec![0.0]),
+            UnifiedTensor2D::zeros(1, 2).expect("w"),
+            Some(&[0.0]),
             Activation::None,
         )
         .expect("layer");
 
-        let x = Tensor2D::from_vec(vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, -1.0], 4, 2)
-            .expect("x");
+        let x = Tensor2D::from_vec(vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, -1.0], 4, 2).expect("x");
         let target = [3.0f32, -2.0, 0.0, 8.0];
         let mut pred = Tensor2D::zeros(4, 1).expect("pred");
         let mut dy = Tensor2D::zeros(4, 1).expect("dy");
@@ -656,11 +826,16 @@ mod tests {
                 *g = 2.0 * (*p - *t) / 4.0;
             }
             layer
-                .backward(x.view(), dy.view(), None, Some(dw.view_mut()), Some(&mut db))
+                .backward(
+                    x.view(),
+                    None,
+                    dy.view(),
+                    None,
+                    Some(dw.view_mut()),
+                    Some(&mut db),
+                )
                 .expect("backward");
-            layer
-                .apply_sgd(dw.view(), Some(&db), 0.15)
-                .expect("sgd");
+            layer.apply_sgd(dw.view(), Some(&db), 0.15).expect("sgd");
         }
 
         layer
@@ -671,7 +846,7 @@ mod tests {
 
     #[test]
     fn rust_lattice_rejects_mismatched_dimensions_safely() {
-        let w = Tensor2D::zeros(2, 3).expect("w");
+        let w = UnifiedTensor2D::zeros(2, 3).expect("w");
         let layer = LinearLayer::new(w, None, Activation::Relu).expect("layer");
         let bad_x = Tensor2D::zeros(2, 4).expect("bad x");
         let mut y = Tensor2D::zeros(2, 2).expect("y");
