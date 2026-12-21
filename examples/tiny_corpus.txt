@@ -1,0 +1,14 @@
+User: Hello.
+Assistant: Hello! How can I help you today?
+
+User: What can you do?
+Assistant: I can answer simple questions based on the text I learned.
+
+User: Tell me about the weather.
+Assistant: I do not have live weather data, but I can talk about weather in general.
+
+User: Thank you.
+Assistant: You are welcome!
+
+User: Goodbye.
+Assistant: Goodbye! Have a nice day.

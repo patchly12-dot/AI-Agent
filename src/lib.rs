@@ -1,11 +1,14 @@
 #![deny(unsafe_code)]
 
 mod ffi;
+mod safetensors;
 pub mod tensor;
+pub mod transformer;
 
 use std::fmt;
 
 pub use tensor::{Tensor2D, TensorView, TensorViewMut, UnifiedTensor2D};
+pub use transformer::{ByteTokenizer, TransformerConfig, TransformerModel};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Activation {
@@ -49,6 +52,9 @@ pub enum NeuralError {
     NullPointer,
     AllocationFailed,
     InternalError(i32),
+    Io(String),
+    NumericalError,
+    InvalidModelFile(String),
 }
 
 impl fmt::Display for NeuralError {
@@ -59,6 +65,9 @@ impl fmt::Display for NeuralError {
             Self::NullPointer => write!(f, "unexpected null pointer across FFI boundary"),
             Self::AllocationFailed => write!(f, "aligned unified memory allocation failed"),
             Self::InternalError(code) => write!(f, "C++ neural engine internal error ({code})"),
+            Self::Io(msg) => write!(f, "neural model I/O error: {msg}"),
+            Self::NumericalError => write!(f, "neural model encountered non-finite numeric values"),
+            Self::InvalidModelFile(msg) => write!(f, "invalid neural model file: {msg}"),
         }
     }
 }
