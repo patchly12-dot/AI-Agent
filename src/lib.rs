@@ -666,6 +666,15 @@ mod tests {
         let input = Tensor2D::from_vec(vec![1.0, 2.0], 2, 1).expect("input");
         let target = Tensor2D::from_vec(vec![0.5, 0.5], 2, 1).expect("target");
 
+        let empty_run = network.train_iterations(
+            input.view(),
+            target.view(),
+            0,
+            0.02,
+            ComputeBackend::CpuAccelerate,
+        );
+        assert!(matches!(empty_run, Err(NeuralError::InvalidDimension(_))));
+
         let losses = network
             .train_iterations(
                 input.view(),
@@ -736,6 +745,7 @@ mod tests {
                 *gradient = prediction - target;
             }
             let mut weight_gradient = Tensor2D::zeros(1, 2).expect("weight gradient");
+            let mut bias_gradient = [0.0f32; 1];
             layer
                 .backward(
                     input.view(),
@@ -743,13 +753,14 @@ mod tests {
                     upstream.view(),
                     None,
                     Some(weight_gradient.view_mut()),
-                    None,
+                    Some(&mut bias_gradient),
                 )
                 .expect("backward pass");
 
-            let loss_for_weights = |weights: &[f32]| {
-                let candidate = LinearLayer::from_slices(weights, 1, 2, Some(&bias), activation)
-                    .expect("valid candidate layer");
+            let loss_for_parameters = |weights: &[f32], candidate_bias: &[f32]| {
+                let candidate =
+                    LinearLayer::from_slices(weights, 1, 2, Some(candidate_bias), activation)
+                        .expect("valid candidate layer");
                 let mut output = Tensor2D::zeros(2, 1).expect("output");
                 candidate
                     .forward(
@@ -772,13 +783,27 @@ mod tests {
                 let mut minus = initial_weights;
                 plus[index] += epsilon;
                 minus[index] -= epsilon;
-                let numeric_gradient =
-                    (loss_for_weights(&plus) - loss_for_weights(&minus)) / (2.0 * epsilon);
+                let numeric_gradient = (loss_for_parameters(&plus, &bias)
+                    - loss_for_parameters(&minus, &bias))
+                    / (2.0 * epsilon);
                 assert!(
                     (analytic_gradient - numeric_gradient).abs() < 2e-3,
                     "{activation:?} weight {index}: backprop {analytic_gradient}, finite difference {numeric_gradient}"
                 );
             }
+
+            let mut bias_plus = bias;
+            let mut bias_minus = bias;
+            bias_plus[0] += epsilon;
+            bias_minus[0] -= epsilon;
+            let numeric_bias_gradient = (loss_for_parameters(&initial_weights, &bias_plus)
+                - loss_for_parameters(&initial_weights, &bias_minus))
+                / (2.0 * epsilon);
+            assert!(
+                (bias_gradient[0] - numeric_bias_gradient).abs() < 2e-3,
+                "{activation:?} bias: backprop {}, finite difference {numeric_bias_gradient}",
+                bias_gradient[0]
+            );
         }
     }
 
