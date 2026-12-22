@@ -86,6 +86,34 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 Tool execution and MCP transport are intentionally not implemented in this crate: Nova's backend must expose tools to the model, validate arguments, and require its existing policy/approval gate before executing anything. The backend source is not part of this repository, so this change does not bypass that boundary.
 
+## Deterministic tools and output verification
+
+The native Rust verifier provides arithmetic and policy checks without asking the model to calculate or authorizing side effects. Campaign `net_profit` here means gross profit less ad spend; it excludes shipping, payment fees, operating costs, taxes, and refunds:
+
+```rust
+use nova_neural_core::{
+    calculate_roas, generate_with_critic, BusinessRules, CampaignStatus,
+};
+
+let metrics = calculate_roas(10_000.0, 18_000.0, 50.0)?;
+assert_eq!(metrics.status, CampaignStatus::Loss);
+assert_eq!(metrics.net_profit, -1_000.0);
+
+let rules = BusinessRules::default(); // default maximum discount: 15%
+let report = rules.validate_discount(20.0);
+assert!(!report.passed());
+
+let checked = generate_with_critic(
+    "Draft a response",
+    3,
+    |prompt| model.generate(prompt, 200, 0.2, 7, ComputeBackend::Auto),
+    |text| rules.validate_marketing_copy(text, &[]),
+)?;
+println!("{}", checked.content);
+```
+
+`BusinessRules` also checks prohibited/required phrases and validates strict JSON syntax, top-level required fields, and their value types. The critic loop feeds validation errors back to the generator and stops after at most five attempts; rejected output is returned as an error, not accepted as a success. This crate does not execute generated code, connect MCP, send emails, or bypass a backend approval gate. Any external tool with side effects must still be separately authorized by Nova's backend.
+
 ## Verify
 
 ```bash

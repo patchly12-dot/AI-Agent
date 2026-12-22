@@ -5,12 +5,18 @@ pub mod rag;
 mod safetensors;
 pub mod tensor;
 pub mod transformer;
+pub mod verifier;
 
 use std::fmt;
 
 pub use rag::{RagIndex, RetrievedChunk};
 pub use tensor::{Tensor2D, TensorView, TensorViewMut, UnifiedTensor2D};
 pub use transformer::{ByteTokenizer, TransformerConfig, TransformerModel};
+pub use verifier::{
+    BusinessRules, CampaignMetrics, CampaignStatus, CriticLoopError, CriticSuccess, JsonField,
+    JsonKind, JsonSchema, ValidationIssue, ValidationReport, VerificationError, calculate_roas,
+    generate_with_critic,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Activation {
