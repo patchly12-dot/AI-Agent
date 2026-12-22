@@ -12,11 +12,83 @@ Hybrid C++ / Rust neural network core built for Apple Silicon (`Accelerate` CPU/
   - `#![deny(unsafe_code)]` at crate level; all `unsafe` FFI calls are isolated inside `src/ffi.rs`.
   - `TensorView`, `TensorViewMut`, `Tensor2D`, and page-aligned `UnifiedTensor2D` validate shapes before crossing FFI and pass contiguous 1D slices zero-copy.
   - `LinearLayer` and `MlpNetwork` enforce dimension invariants and dispatch full batches in one FFI call.
+- **Tiny text model (`src/transformer.rs`):**
+  - A one-block, one-head causal Transformer with a UTF-8 byte tokenizer, next-byte corpus training, greedy or temperature sampling, JSON config, and versioned binary checkpoints.
+  - Saves and loads this Nova architecture as `config.json`, a byte-level BPE `tokenizer.json`, and an F32 `model.safetensors` package.
+  - Dense forward projections dispatch through the existing C++ FFI. Attention and training backprop are currently implemented in Rust; this prototype does not yet use Metal for the whole Transformer.
+  - This is a small proof-of-flow model, not a pretrained or production chat model. The SafeTensors loader accepts only Nova's tensor names/shapes and F32 weights; it does not import arbitrary Hugging Face architectures/checkpoints or quantized weights. Output quality depends on model capacity, corpus quality, and training.
+
+## Train and generate text
+
+The built-in tokenizer maps each UTF-8 byte to one of 256 tokens. Provide a plain UTF-8 corpus, preferably with representative conversation turns such as `User: ...\nAssistant: ...`. Larger and more varied corpora require more training steps and time.
+
+Train with a local corpus and save the resulting model package (training data and checkpoints under `checkpoints/` are excluded from Git):
+
+```bash
+cargo run --release --example train_corpus -- path/to/your-corpus.txt checkpoints/my-model 1000
+```
+
+Continue from that model instead of resetting its weights by adding `--resume`:
+
+```bash
+cargo run --release --example train_corpus -- path/to/your-corpus.txt checkpoints/my-model 1000 --resume
+```
+
+The checked-in architecture is intentionally tiny and the supplied sales examples are only a smoke-test corpus; a lower training loss does not mean the model can reliably answer unseen questions. Use a much larger, permission-cleared dataset and evaluate held-out prompts before relying on its outputs.
+
+```rust
+use nova_neural_core::{ComputeBackend, TransformerConfig, TransformerModel};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let corpus = std::fs::read_to_string("examples/tiny_corpus.txt")?;
+    let config = TransformerConfig {
+        d_model: 8,
+        max_sequence_len: 32,
+        learning_rate: 0.02,
+        seed: 7,
+    };
+    let mut model = TransformerModel::new(config.clone())?;
+    let losses = model.train_corpus(&corpus, 250, ComputeBackend::Auto)?;
+    model.save_pretrained("checkpoints/my-model")?;
+
+    let loaded = TransformerModel::load_pretrained("checkpoints/my-model")?;
+    let response = loaded.generate(
+        "User: Hello!\nAssistant:",
+        120,
+        0.8,
+        42,
+        ComputeBackend::Auto,
+    )?;
+    println!("loss: {} | response: {response}", losses[losses.len() - 1]);
+    Ok(())
+}
+```
+
+## Local RAG retrieval
+
+`RagIndex` chunks local text, ranks matching chunks with BM25-style lexical scoring (including character bigrams for Thai), and builds a context-bounded prompt. Retrieved text is labeled as untrusted reference material; this is retrieval, not a guarantee that a small model will follow sources accurately.
+
+```rust
+use std::error::Error;
+use nova_neural_core::{ComputeBackend, RagIndex, TransformerModel};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let model = TransformerModel::load_pretrained("checkpoints/my-model")?;
+    let text = std::fs::read_to_string("sales-guide.txt")?;
+    let mut index = RagIndex::new();
+    index.add_document("sales-guide.txt", &text)?;
+    let prompt = index.build_prompt("ลูกค้าบอกว่าสินค้าแพง ควรตอบอย่างไร", 3, 256)?;
+    let answer = model.generate(&prompt, 120, 0.4, 7, ComputeBackend::Auto)?;
+    println!("{answer}");
+    Ok(())
+}
+```
+
+Tool execution and MCP transport are intentionally not implemented in this crate: Nova's backend must expose tools to the model, validate arguments, and require its existing policy/approval gate before executing anything. The backend source is not part of this repository, so this change does not bypass that boundary.
 
 ## Verify
 
 ```bash
-cd nova-neural-core
 cargo test
 ```
 # AI-Agent
