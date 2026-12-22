@@ -1,0 +1,11 @@
+{
+  "max_discount_percent": 15.0,
+  "min_profit_margin_percent": 20.0,
+  "require_approval_above_baht": 50000,
+  "forbidden_ad_words": ["รับประกันหายขาด", "100% ไม่เห็นผลคืนเงินทันที", "ดีที่สุดในโลก"],
+  "credit_term_rules": {
+    "default_days": 30,
+    "max_days": 60,
+    "min_order_for_max_credit": 100000
+  }
+}
