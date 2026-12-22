@@ -305,6 +305,45 @@ impl TransformerModel {
         Ok(losses)
     }
 
+    /// Measure mean next-byte cross entropy over every adjacent byte pair in a corpus.
+    pub fn training_loss(&self, corpus: &str, backend: ComputeBackend) -> Result<f32, NeuralError> {
+        let tokens = self.tokenizer.encode(corpus);
+        if tokens.len() < 2 {
+            return Err(NeuralError::InvalidDimension(
+                "training corpus must contain at least two bytes".to_string(),
+            ));
+        }
+        let max_sequence_len = self.config.max_sequence_len;
+        let mut total_loss = 0.0f64;
+        let mut total_tokens = 0usize;
+        let mut start = 0;
+        while start + 1 < tokens.len() {
+            let input_end = (start + max_sequence_len).min(tokens.len() - 1);
+            let input = &tokens[start..input_end];
+            let targets = &tokens[start + 1..input_end + 1];
+            let cache = self.forward(input, backend)?;
+            for (position, expected) in targets.iter().enumerate() {
+                let logits = &cache.logits[position * VOCAB_SIZE..(position + 1) * VOCAB_SIZE];
+                let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum: f64 = logits
+                    .iter()
+                    .map(|value| f64::from((*value - max_logit).exp()))
+                    .sum();
+                if !sum.is_finite() || sum <= 0.0 {
+                    return Err(NeuralError::NumericalError);
+                }
+                total_loss += f64::from(max_logit) + sum.ln() - f64::from(logits[*expected]);
+                total_tokens += 1;
+            }
+            start = input_end;
+        }
+        let mean = (total_loss / total_tokens as f64) as f32;
+        if !mean.is_finite() {
+            return Err(NeuralError::NumericalError);
+        }
+        Ok(mean)
+    }
+
     /// Generate a continuation using greedy decoding when temperature is zero.
     pub fn generate(
         &self,
@@ -1335,10 +1374,20 @@ mod tests {
         })
         .expect("model");
         let corpus = "abababababab";
+        let corpus_loss_before = model
+            .training_loss(corpus, ComputeBackend::CpuAccelerate)
+            .expect("initial corpus loss");
         let losses = model
             .train_corpus(corpus, 160, ComputeBackend::CpuAccelerate)
             .expect("training");
+        let corpus_loss_after = model
+            .training_loss(corpus, ComputeBackend::CpuAccelerate)
+            .expect("final corpus loss");
         assert_eq!(losses.len(), 160);
+        assert!(
+            corpus_loss_after < corpus_loss_before,
+            "full-corpus loss did not decrease: {corpus_loss_before} -> {corpus_loss_after}"
+        );
         assert!(
             losses.last().expect("training loss") < &losses[0],
             "training loss did not decrease: {} -> {}",

@@ -28,6 +28,12 @@ Train with a local corpus and save the resulting model package (training data an
 cargo run --release --example train_corpus -- path/to/your-corpus.txt checkpoints/my-model 1000
 ```
 
+Continue from that model instead of resetting its weights by adding `--resume`:
+
+```bash
+cargo run --release --example train_corpus -- path/to/your-corpus.txt checkpoints/my-model 1000 --resume
+```
+
 The checked-in architecture is intentionally tiny and the supplied sales examples are only a smoke-test corpus; a lower training loss does not mean the model can reliably answer unseen questions. Use a much larger, permission-cleared dataset and evaluate held-out prompts before relying on its outputs.
 
 ```rust
